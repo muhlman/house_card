@@ -1,10 +1,55 @@
 /**
- * Fork_U-House_Card v12.0 (AI Storyteller Edition)
+ * Fork_U-House_Card v12.0 (AI Storyteller Edition) - release 1.666.4
+ * * BATTERY: 60 FPS by default; battery_saver: true caps touch screens at 20/30 FPS. The canvas stops off screen,
+ *   on a hidden page and when nothing is drawn; badges rebuilt only when a card entity (rooms, overlays, events) changes.
+ * * FIX: Current rain rate from precipitation_entity (weather entities have no precipitation attribute); 0 stays 0.
  * * FEATURE: Long, descriptive, "AI-like" status messages with context & reasoning.
  * * FEATURE: Pollen support restored & integrated into advice logic.
  * * FEATURE: Wind Chill logic (Wind + Cold temp = specific advice).
  * * VISUALS: Prism Classic (Stars, Fog, No-Glow Rain) + Gaming Ambient Mode.
  */
+
+// Frame clock: the same algorithm as src/utils/frame-clock.js of fork_u-weather_aware_2. Loops that use it
+// with the same fps draw on the same display refresh (a grid in wall-clock time), so the house card and
+// the full-screen weather effect draw on the same refreshes instead of separate ones.
+const TAU = Math.PI * 2;
+
+class FrameClock {
+  constructor() {
+    this.vsync = 1000 / 60; // refresh interval, measured from rAF times
+    this.blockMin = Infinity;
+    this.blockN = 0;
+    this.prevTs = 0;
+    this.cx = 0; // running circular mean of the refresh phase
+    this.cy = 0;
+    this.nextK = -Infinity;
+  }
+
+  /** True when the refresh at rAF time `ts` is on the grid for `fps`. Call once per rAF. */
+  due(ts, fps) {
+    if (this.prevTs) {
+      const d = ts - this.prevTs;
+      if (d > 3 && d < this.blockMin) this.blockMin = d;
+      if (++this.blockN >= 60) {
+        if (this.blockMin >= 4 && this.blockMin <= 50) this.vsync = this.blockMin;
+        this.blockMin = Infinity;
+        this.blockN = 0;
+      }
+    }
+    this.prevTs = ts;
+    const vs = this.vsync;
+    const abs = ((typeof performance !== 'undefined' && performance.timeOrigin) || 0) + ts;
+    const a = ((abs % vs) / vs) * TAU;
+    this.cx = this.cx * 0.9 + Math.cos(a);
+    this.cy = this.cy * 0.9 + Math.sin(a);
+    const phase = (((Math.atan2(this.cy, this.cx) / TAU) + 1) % 1) * vs;
+    const k = Math.round((abs - phase) / vs); // index of this refresh, the same in every loop
+    const m = Math.max(1, Math.round(1000 / fps / vs)); // draw on every m-th refresh
+    if (k < this.nextK && this.nextK - k <= m) return false;
+    this.nextK = (Math.floor(k / m) + 1) * m;
+    return true;
+  }
+}
 
 const TRANSLATIONS = {
     en: {
@@ -72,7 +117,7 @@ const TRANSLATIONS = {
         advice_snow_soon: "<span class='value-pill pill-1'>❄️ <b>ZACHOWAJ OSTROŻNOŚĆ</b></span>  Ok. godziny <span class='value-pill'><b>{time}</b></span> zacznie padać śnieg. Warunki drogowe mogą się gwałtownie pogorszyć.",
         
         // 4. AKTUALNA POGODA
-        advice_rain_now: "<span class='value-pill pill-1'>🌧️ <b>DESZCZ</b></span>  Aktualny opad to <span class='value-pill'><b>{val}</b> mm</span>. Jest mokro i ślisko. Jeśli musisz wyjść, koniecznie weź kurtkę przeciwdeszczową.",
+        advice_rain_now: "<span class='value-pill pill-1'>🌧️ <b>DESZCZ</b></span>  Aktualny opad to <span class='value-pill'><b>{val}</b> mm/h</span>. Jest mokro i ślisko. Jeśli musisz wyjść, koniecznie weź kurtkę przeciwdeszczową.",
         advice_snow_now: "<span class='value-pill pill-1'>🌨️ <b>ŚNIEG</b></span>  Na zewnątrz sypie śnieg. Jest <span class='value-pill'><b>malowniczo</b></span>, ale pamiętaj o ciepłym ubraniu i czapce.",
         
         // 5. UV
@@ -110,6 +155,15 @@ class ForkUHouseCard extends HTMLElement {
       this._lightningTimer = 0;
       this._flashOpacity = 0;
       this._lightningBolt = null;
+
+      // Battery: frame cap, visibility, change detection
+      this._lastFrameTs = 0;
+      this._frameClock = new FrameClock();
+      this._k = 1;
+      this._onScreen = true;
+      this._io = null;
+      this._sig = '';
+      this._onVis = () => this._kick();
     }
   
     static getStubConfig() {
@@ -139,6 +193,7 @@ class ForkUHouseCard extends HTMLElement {
       if (!config.rooms || !Array.isArray(config.rooms)) throw new Error("Missing 'rooms' list.");
       this._config = config;
       this._lang = config.language || 'en';
+      this._sig = '';
       this._render();
     }
   
@@ -160,27 +215,104 @@ class ForkUHouseCard extends HTMLElement {
     }
     _isFahrenheit() { return this._tempUnit() === '°F'; }
     _toC(v) { return this._isFahrenheit() ? (v - 32) * 5 / 9 : v; }
-    _toKmh(v) {
-        const u = this._config.wind_speed_unit || this._hass?.config?.unit_system?.wind_speed || 'km/h';
+    // Unit order: wind_speed_unit in the config, then the unit the source reports
+    // (a sensor's unit_of_measurement, a weather entity's wind_speed_unit), then HA's unit system.
+    _toKmh(v, sourceUnit) {
+        const u = String(this._config.wind_speed_unit || sourceUnit || this._hass?.config?.unit_system?.wind_speed || 'km/h').toLowerCase();
         if (u === 'mph') return v * 1.609344;
         if (u === 'm/s') return v * 3.6;
-        if (u === 'kn') return v * 1.852;
+        if (u === 'kn' || u === 'kt') return v * 1.852;
+        if (u === 'ft/s') return v * 1.09728;
         return v;
     }
 
     connectedCallback() {
-      if (this.shadowRoot && !this._resizeObserver) {
-          const card = this.shadowRoot.querySelector('.card');
-          if (card) {
-              this._resizeObserver = new ResizeObserver(() => this._resizeCanvas());
-              this._resizeObserver.observe(card);
-          }
+      const card = this.shadowRoot ? this.shadowRoot.querySelector('.card') : null;
+      if (card && card !== this._observedCard) {
+          // _render() made a new card: observe the new one
+          if (this._resizeObserver) { this._resizeObserver.disconnect(); this._resizeObserver = null; }
+          if (this._io) { this._io.disconnect(); this._io = null; }
+          this._observedCard = card;
       }
+      if (card && !this._resizeObserver) {
+          this._resizeObserver = new ResizeObserver(() => this._resizeCanvas());
+          this._resizeObserver.observe(card);
+      }
+      if (card && !this._io && 'IntersectionObserver' in window) {
+          this._io = new IntersectionObserver(entries => {
+              this._onScreen = entries.some(e => e.isIntersecting);
+              this._kick();
+          });
+          this._io.observe(card);
+      }
+      document.removeEventListener('visibilitychange', this._onVis);
+      document.addEventListener('visibilitychange', this._onVis);
+      this._kick();
     }
   
     disconnectedCallback() {
-      if (this._resizeObserver) this._resizeObserver.disconnect();
+      if (this._resizeObserver) { this._resizeObserver.disconnect(); this._resizeObserver = null; }
+      if (this._io) { this._io.disconnect(); this._io = null; }
+      this._observedCard = null;
+      document.removeEventListener('visibilitychange', this._onVis);
+      this._stopLoop();
+    }
+
+    // --- Battery: run the canvas loop only when it is seen and has something to draw ---
+    _canRun() {
+      return this.isConnected && this._onScreen && document.visibilityState !== 'hidden';
+    }
+
+    _needsAnimation() {
+      if (!this._hass || !this._config || !this._ctx) return false;
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return false;
+      if (this._flashOpacity > 0) return true;
+      const wEnt = this._config.weather_entity;
+      const wState = this._config.test_weather_state || (wEnt ? this._hass.states[wEnt]?.state : "");
+      const isNight = this._hass.states[this._config.sun_entity || 'sun.sun']?.state === 'below_horizon';
+      const coverage = this._getCloudCoverage();
+      if (isNight && coverage < 80) return true;
+      if (wState === 'fog' || (isNight && ['rainy','cloudy'].includes(wState))) return true;
+      if ((wState && !['clear-night','sunny'].includes(wState)) || coverage > 20) return true;
+      return ['rainy','pouring','lightning','lightning-rainy','snowy','snowy-rainy'].includes(wState);
+    }
+
+    _stopLoop() {
       if (this._animationFrame) cancelAnimationFrame(this._animationFrame);
+      this._animationFrame = null;
+    }
+
+    _kick() {
+      if (this._canRun() && this._needsAnimation()) {
+        if (!this._animationFrame) {
+          if (!this._starsReady) { this._initStars(); this._starsReady = true; }
+          this._lastFrameTs = 0;
+          this._animationFrame = requestAnimationFrame(t => this._animate(t));
+        }
+      } else {
+        this._stopLoop();
+        if (this._ctx && this._canRun()) this._ctx.clearRect(0, 0, this._canvas.width, this._canvas.height);
+      }
+    }
+
+    // 60 fps everywhere by default. battery_saver: true restores upstream's touch-screen cap: 30 fps while
+    // rain, snow or lightning falls; 20 fps for stars, clouds and fog, which move less than a pixel per frame
+    // at 20 fps up to about 16 km/h of wind (30 fps above).
+    _fpsCap(wState, moveSpeed) {
+      if (this._config.battery_saver !== true) return 60;
+      if (!(('ontouchstart' in window) || navigator.maxTouchPoints > 0)) return 60;
+      const fast = ['rainy', 'pouring', 'lightning', 'lightning-rainy', 'snowy', 'snowy-rainy'].includes(wState) ||
+        this._flashOpacity > 0 || (this._lightningBolt && this._lightningBolt.life > 0) || moveSpeed > 1.1;
+      return fast ? 30 : 20;
+    }
+
+    _stateSig() {
+      const c = this._config, st = this._hass.states;
+      const ids = [c.weather_entity, c.sun_entity || 'sun.sun', c.season_entity, c.cloud_coverage_entity, c.aqi_entity, c.pollen_entity,
+        c.uv_entity, c.wind_speed_entity, c.wind_direction_entity, c.precipitation_entity, c.party_mode_entity, ...(c.rooms || []).map(r => r.entity),
+        ...(Array.isArray(c.overlays) ? c.overlays : []).map(o => o && o.entity),
+        ...(Array.isArray(c.events) ? c.events : []).map(e => e && e.entity)];
+      return new Date().toDateString() + '|' + (c.test_weather_state || '') + '|' + ids.map(id => (id && st[id]) ? st[id].last_updated : '-').join('|');
     }
 
      // --- NOWA LOGIKA WYBORU OBRAZKA ---
@@ -337,6 +469,9 @@ class ForkUHouseCard extends HTMLElement {
     // --- DATA LOGIC ---
     _updateData() {
       if (!this._hass || !this.shadowRoot.querySelector('.card')) return;
+      const sig = this._stateSig();
+      if (sig === this._sig) { this._kick(); return; }
+      this._sig = sig;
 
       // --- AKTUALIZACJA TŁA (DYNAMICZNA) ---
       const candidates = this._calculateImage();
@@ -377,10 +512,7 @@ class ForkUHouseCard extends HTMLElement {
       this._generateAIStatus(median);
   
       // Animation Loop
-      if (!this._animationFrame && this._canvas) {
-        this._initStars();
-        this._animate();
-      }
+      if (this._canvas) this._kick();
     }
   
     // Optional overlays (a car per person, holiday decorations): shown while the entity is in
@@ -534,7 +666,7 @@ class ForkUHouseCard extends HTMLElement {
             // Jeśli ma padać w ciągu 3h
             if (nextRain) {
                 const time = new Date(nextRain.datetime).getHours() + ":00";
-                const p = nextRain.precipitation || "~";
+                const p = (typeof nextRain.precipitation === 'number') ? nextRain.precipitation : "~";
                 msg = nextRain.condition === 'snowy' 
                     ? this._t('advice_snow_soon', {time}) 
                     : this._t('advice_rain_soon', {time, val: p});
@@ -542,7 +674,8 @@ class ForkUHouseCard extends HTMLElement {
             }
             // 5. BIEŻĄCE WARUNKI
             else if (['rainy', 'pouring'].includes(condition)) {
-                msg = this._t('advice_rain_now', {val: wObj.attributes.precipitation || "~"}); 
+                const rate = this._getRainRate(wObj);
+                msg = this._t('advice_rain_now', {val: rate !== null ? rate : "~"}); 
                 level = "warn";
             }
             else if (['snowy', 'snowy-rainy'].includes(condition)) {
@@ -585,6 +718,14 @@ class ForkUHouseCard extends HTMLElement {
         if (footer) footer.setAttribute('data-status', level);
     }
 
+    _getRainRate(wObj) {
+        // Current rain rate (mm/h): precipitation_entity first, then the weather entity's attribute if it has one.
+        const fromEntity = this._getStateVal(this._config.precipitation_entity);
+        if (fromEntity !== null) return fromEntity;
+        const attr = parseFloat(wObj?.attributes?.precipitation);
+        return isNaN(attr) ? null : attr;
+    }
+
     _getStateVal(id) {
         if (!id || !this._hass.states[id]) return null;
         const v = parseFloat(this._hass.states[id].state);
@@ -592,18 +733,23 @@ class ForkUHouseCard extends HTMLElement {
     }
 
     _getWindData() {
-        let speed = 10, bearing = 270;
-        if(this._config.wind_speed_entity && this._hass.states[this._config.wind_speed_entity]) 
-            speed = parseFloat(this._hass.states[this._config.wind_speed_entity].state);
-        else if(this._hass.states[this._config.weather_entity]?.attributes?.wind_speed) 
-            speed = parseFloat(this._hass.states[this._config.weather_entity].attributes.wind_speed);
+        let speed = 10, bearing = 270, speedUnit = null;
+        const windEnt = this._config.wind_speed_entity && this._hass.states[this._config.wind_speed_entity];
+        const wAttrs = this._hass.states[this._config.weather_entity]?.attributes;
+        if (windEnt) {
+            speed = parseFloat(windEnt.state);
+            speedUnit = windEnt.attributes?.unit_of_measurement;
+        } else if (wAttrs?.wind_speed) {
+            speed = parseFloat(wAttrs.wind_speed);
+            speedUnit = wAttrs.wind_speed_unit;
+        }
 
         if(this._config.wind_direction_entity && this._hass.states[this._config.wind_direction_entity]) 
             bearing = parseFloat(this._hass.states[this._config.wind_direction_entity].state);
         else if(this._hass.states[this._config.weather_entity]?.attributes?.wind_bearing) 
             bearing = parseFloat(this._hass.states[this._config.weather_entity].attributes.wind_bearing);
             
-        speed = isNaN(speed) ? 5 : this._toKmh(speed);
+        speed = isNaN(speed) ? 5 : this._toKmh(speed, speedUnit);
         return { speed, bearing: isNaN(bearing)?270:bearing };
     }
 
@@ -681,6 +827,11 @@ class ForkUHouseCard extends HTMLElement {
               z-index: 2; pointer-events: none; opacity: 0; transition: opacity 1.5s ease;
           }
           .card.gaming-active .ambient-layer { opacity: 1; }
+          /* Battery: the blobs only move while gaming mode shows them */
+          .ambient-layer { visibility: hidden; transition: opacity 1.5s ease, visibility 0s linear 1.5s; }
+          .card.gaming-active .ambient-layer { visibility: visible; transition: opacity 1.5s ease, visibility 0s; }
+          .card:not(.gaming-active) .ambient-light { animation-play-state: paused; }
+          @media (prefers-reduced-motion: reduce) { .ambient-light { animation: none; } }
           
           .ambient-light {
              position: absolute; border-radius: 50%; filter: blur(70px);
@@ -817,14 +968,22 @@ class ForkUHouseCard extends HTMLElement {
         }
     }
 
-    _animate() {
-      if (!this._ctx) return;
-      
+    _animate(ts) {
+      this._animationFrame = null;
+      if (!this._ctx || !this._canRun() || !this._needsAnimation()) { this._kick(); return; }
       const wEnt = this._config.weather_entity;
       let wState = this._config.test_weather_state || (wEnt ? this._hass.states[wEnt]?.state : "");
       const { speed, bearing } = this._getWindData();
       const windDirX = (bearing > 180 || bearing < 0) ? -1 : 1;
       let moveSpeed = speed / 15; if (moveSpeed < 0.2) moveSpeed = 0.2; if (moveSpeed > 6) moveSpeed = 6;
+
+      if (!this._frameClock.due(ts, this._fpsCap(wState, moveSpeed))) {
+        this._animationFrame = requestAnimationFrame(t => this._animate(t));
+        return;
+      }
+      // k = frames of 60 fps that passed; motion below is scaled by it, so speeds match the old 60 fps look
+      this._k = this._lastFrameTs ? Math.min((ts - this._lastFrameTs) / (1000 / 60), 4) : 1;
+      this._lastFrameTs = ts;
       
       const sunEnt = this._config.sun_entity || 'sun.sun';
       const isNight = this._hass.states[sunEnt]?.state === 'below_horizon';
@@ -849,10 +1008,10 @@ class ForkUHouseCard extends HTMLElement {
       if (this._flashOpacity > 0) {
           this._ctx.fillStyle = `rgba(255, 255, 255, ${this._flashOpacity})`;
           this._ctx.fillRect(0,0, this._canvas.width, this._canvas.height);
-          this._flashOpacity -= 0.05;
+          this._flashOpacity -= 0.05 * this._k;
       }
 
-      this._animationFrame = requestAnimationFrame(() => this._animate());
+      this._animationFrame = requestAnimationFrame(t => this._animate(t));
     }
 
     _drawStars(coverage) {
@@ -880,7 +1039,7 @@ class ForkUHouseCard extends HTMLElement {
         }
         
         this._fogParticles.forEach(f => {
-            f.x += f.speed * (speed * 0.5);
+            f.x += f.speed * (speed * 0.5) * this._k;
             if (f.x > this._canvas.width + 100) f.x = -100;
             
             const g = this._ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.radius);
@@ -902,7 +1061,7 @@ class ForkUHouseCard extends HTMLElement {
         }
         if (this._clouds.length > target) this._clouds.pop();
         this._clouds.forEach((cloud, index) => {
-            cloud.x += baseSpeed * 0.3 * dirX; 
+            cloud.x += baseSpeed * 0.3 * dirX * this._k; 
             if ((dirX > 0 && cloud.x > this._canvas.width + 200) || (dirX < 0 && cloud.x < -200)) { this._clouds.splice(index, 1); return; }
             this._ctx.save(); this._ctx.translate(cloud.x, cloud.y); this._ctx.scale(cloud.scale, cloud.scale);
             cloud.puffs.forEach(puff => {
@@ -920,34 +1079,34 @@ class ForkUHouseCard extends HTMLElement {
     }
 
     _drawRain(intensity, windDirX, windSpeed) {
-      if (this._particles.length < 150 * intensity) this._particles.push({ x: Math.random() * this._canvas.width, y: -20, speed: 15 + windSpeed, length: 15 + Math.random() * 10 });
+      for (let n = Math.max(1, Math.round(this._k)); n > 0 && this._particles.length < 150 * intensity; n--) this._particles.push({ x: Math.random() * this._canvas.width, y: -20, speed: 15 + windSpeed, length: 15 + Math.random() * 10 });
       this._ctx.strokeStyle = 'rgba(174, 194, 224, 0.6)'; this._ctx.lineWidth = 1; this._ctx.beginPath();
       const angleX = windDirX * (windSpeed * 1.5);
       for (let i = 0; i < this._particles.length; i++) {
           const p = this._particles[i];
           this._ctx.moveTo(p.x, p.y); this._ctx.lineTo(p.x + angleX, p.y + p.length);
-          p.y += p.speed; p.x += angleX;
+          p.y += p.speed * this._k; p.x += angleX * this._k;
           if (p.y > this._canvas.height || p.x > this._canvas.width + 50 || p.x < -50) { this._particles.splice(i, 1); i--; }
       }
       this._ctx.stroke();
     }
 
     _drawSnow(windDirX, windSpeed) {
-      if (this._particles.length < 100) this._particles.push({ x: Math.random() * this._canvas.width, y: -10, speed: 1 + Math.random(), radius: 1.5 + Math.random() });
+      for (let n = Math.max(1, Math.round(this._k)); n > 0 && this._particles.length < 100; n--) this._particles.push({ x: Math.random() * this._canvas.width, y: -10, speed: 1 + Math.random(), radius: 1.5 + Math.random() });
       this._ctx.fillStyle = 'rgba(255, 255, 255, 0.8)'; this._ctx.beginPath();
       for (let i = 0; i < this._particles.length; i++) {
           const p = this._particles[i];
           this._ctx.moveTo(p.x, p.y); this._ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
-          p.y += p.speed; p.x += (Math.sin(p.y * 0.03) * 0.5) + (windDirX * windSpeed * 0.5);
+          p.y += p.speed * this._k; p.x += ((Math.sin(p.y * 0.03) * 0.5) + (windDirX * windSpeed * 0.5)) * this._k;
           if (p.y > this._canvas.height || p.x > this._canvas.width + 50 || p.x < -50) { this._particles.splice(i, 1); i--; }
       }
       this._ctx.fill();
     }
     
     _handleLightning() {
-        this._lightningTimer++;
-        if (this._lightningTimer > 200 && Math.random() > 0.98) { this._triggerLightning(); this._lightningTimer = 0; }
-        if (this._lightningBolt && this._lightningBolt.life > 0) { this._drawBolt(this._lightningBolt); this._lightningBolt.life--; }
+        this._lightningTimer += this._k;
+        if (this._lightningTimer > 200 && Math.random() > 1 - 0.02 * this._k) { this._triggerLightning(); this._lightningTimer = 0; }
+        if (this._lightningBolt && this._lightningBolt.life > 0) { this._drawBolt(this._lightningBolt); this._lightningBolt.life -= this._k; }
     }
     _triggerLightning() {
         const startX = Math.random() * this._canvas.width; const path = [{x: startX, y: 0}]; let currX = startX, currY = 0;

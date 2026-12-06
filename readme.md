@@ -90,11 +90,15 @@ wind_direction_entity: sensor.wind_bearing
 uv_entity: sensor.uv_index
 aqi_entity: sensor.waqi_pm2_5
 pollen_entity: sensor.pollen_level
+precipitation_entity: sensor.openweathermap_rain_intensity   # current rain rate (mm/h) for the rain advice
 party_mode_entity: input_boolean.gaming_mode
 
 # --- Units (normally auto-detected from Home Assistant) ---
 # temperature_unit: "°F"          # or "°C"; include the degree sign
-# wind_speed_unit: mph            # km/h (default), mph, m/s, kn
+# wind_speed_unit: mph            # km/h, mph, m/s, kn, ft/s; overrides the unit the entity reports
+
+# --- Animation ---
+# battery_saver: true             # cap the animation at 20-30 FPS on touch screens (default: 60 FPS)
 
 # --- Sizing ---
 # aspect_ratio: "4:3"             # default; the card sets its height from its width
@@ -161,8 +165,9 @@ Notes:
   visible effect unless you re-enable `.median-pill`.
 * Thresholds are defined in °C and km/h. The card reads Home Assistant's unit system and
   converts automatically, so °F / mph installs classify correctly and the advisory prints the
-  native unit. Use the `*_unit` keys only if a sensor reports in a different unit than Home
-  Assistant's setting.
+  native unit. Wind speed uses the unit the source reports (a sensor's `unit_of_measurement`, or
+  the weather entity's `wind_speed_unit`) before Home Assistant's setting. Use the `*_unit` keys
+  only to override that.
 
 ### How the house image is chosen
 
